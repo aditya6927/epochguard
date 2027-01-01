@@ -311,6 +311,7 @@ def test_sanitized_failures(caplog, capsys):
     pipeline.sources["pypi-requests-reported-v1"].retrieve = failed
     result = asyncio.run(pipeline.verify(request))
     assert result.verdict == "INSUFFICIENT"
+    assert result.claims[1].reason_code == "VERIFIER_ERROR"
     assert "PRIVATE_KEY" not in result.model_dump_json() + caplog.text + capsys.readouterr().out
     assert request.candidate not in caplog.text and PYTHON not in caplog.text
 

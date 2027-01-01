@@ -1,17 +1,35 @@
-"""Trusted dispatch; only deterministic source-specific comparisons issue verdicts."""
+"""Compiled policy adapters and compatibility mapping for the 004B contract."""
 
 import json
 import re
 
-from verifier.contract import POLICY as OLD_POLICY, SCHEMA as OLD_SCHEMA, SOURCE_URL, VerificationRequest
-from verifier.policy import digest, verify as verify_python
-from verifier.retrieval import Page, RetrievalFailure, RetrievalTimeout, unique_object
-
-from .contract import ClaimResult, Evidence, NumericVersion, PYTHON_POLICY, PYPI_URL
-from .retrieval import MAX_EVIDENCE_BYTES
 from pydantic import TypeAdapter
 
+from verifier.contract import SOURCE_URL
+from verifier.policy import digest, primary_label, MissingLabel
+from verifier.retrieval import Page, RetrievalFailure, RetrievalTimeout
+
+from .contract import (
+    ClaimResult,
+    Evidence as WireEvidence,
+    NumericVersion,
+    PYPI_POLICY,
+    PYPI_URL,
+    PYTHON_POLICY,
+)
+from .retrieval import MAX_EVIDENCE_BYTES
+from .typed_policy import (
+    Claim,
+    Evaluation,
+    Evidence,
+    Outcome,
+    PolicyFailure,
+    StaticPolicyRegistry,
+    UnknownPolicy,
+)
+
 VERSION = TypeAdapter(NumericVersion)
+POLICY_VERSION = 1
 
 
 def insufficient(claim, reason):
@@ -22,9 +40,9 @@ def insufficient(claim, reason):
 def reference(page, version):
     content_hash = digest(page.content)
     identity = f"{page.url}|{page.retrieval_mode}|{page.retrieval_id}|{content_hash}"
-    return Evidence(evidence_id=digest(identity), url=page.url, retrieval_mode=page.retrieval_mode,
-                    retrieval_id=page.retrieval_id, content_sha256=content_hash,
-                    observed_version=version, retrieved_at=page.retrieved_at, observed_at=page.retrieved_at)
+    return WireEvidence(evidence_id=digest(identity), url=page.url, retrieval_mode=page.retrieval_mode,
+                        retrieval_id=page.retrieval_id, content_sha256=content_hash,
+                        observed_version=version, retrieved_at=page.retrieved_at, observed_at=page.retrieved_at)
 
 
 def validate_page(page, *, python, fixture):
@@ -42,19 +60,10 @@ def validate_page(page, *, python, fixture):
     return page
 
 
-class GuardedRetriever:
-    def __init__(self, source, *, python, fixture):
-        self.source, self.python, self.fixture = source, python, fixture
-        self.page = None
-
-    async def retrieve(self):
-        self.page = validate_page(await self.source.retrieve(), python=self.python, fixture=self.fixture)
-        return self.page
-
-
 def pypi_version(content):
     def invalid_constant(_):
         raise ValueError("invalid constant")
+
     data = json.loads(content, object_pairs_hook=unique_object, parse_constant=invalid_constant)
     if not isinstance(data, dict) or not isinstance(data.get("info"), dict):
         raise ValueError("invalid envelope")
@@ -65,34 +74,139 @@ def pypi_version(content):
     return VERSION.validate_python(info.get("version"), strict=True)
 
 
-async def verify_claim(claim, source, *, request_id, fixture, clock):
-    python = claim.policy_id == PYTHON_POLICY
-    retriever = GuardedRetriever(source, python=python, fixture=fixture)
-    if python:
-        # The qualified parser, label extraction, ordering and reason rules are reused intact.
-        request = VerificationRequest(schema_version=OLD_SCHEMA, policy_id=OLD_POLICY,
-                                      request_id=request_id, candidate=claim.source.source_text,
-                                      candidate_sha256=digest(claim.source.source_text))
-        old = await verify_python(request, retriever, clock=clock)
-        evidence = [reference(retriever.page, old.evidence[0].observed_version)] if old.evidence else []
-        return ClaimResult(claim=claim, verdict=old.verdict, reason_code=old.reason_code,
-                           evidence_requirements_satisfied=bool(evidence), evidence=evidence)
-    try:
-        page = await retriever.retrieve()
-        if not -2 <= (clock() - page.retrieved_at).total_seconds() <= 60:
-            return insufficient(claim, "STALE_OBSERVATION")
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+class PageAdapter:
+    """Common transport envelope checks for policy-specific evidence adapters."""
+
+    def __init__(self, *, policy_id, python):
+        self.policy_id = policy_id
+        self.python = python
+
+    async def collect(self, claim, source, *, fixture, clock):
         try:
-            observed = pypi_version(page.content)
+            page = validate_page(await source.retrieve(), python=self.python, fixture=fixture)
+        except RetrievalTimeout:
+            raise PolicyFailure("RETRIEVAL_TIMEOUT") from None
+        except RetrievalFailure:
+            raise PolicyFailure("RETRIEVAL_FAILURE") from None
+        if not -2 <= (clock() - page.retrieved_at).total_seconds() <= 60:
+            raise PolicyFailure("STALE_OBSERVATION")
+        try:
+            observed = self.parse(page.content)
+        except PolicyFailure:
+            raise
+        except ValueError:
+            raise PolicyFailure("INSUFFICIENT_EVIDENCE") from None
+        return Evidence(source_id=page.url, subject=claim.subject, observed_value=observed,
+                        retrieval_mode=page.retrieval_mode, retrieval_id=page.retrieval_id,
+                        content_sha256=digest(page.content), retrieved_at=page.retrieved_at,
+                        observed_at=page.retrieved_at)
+
+
+class PythonReleaseAdapter(PageAdapter):
+    def __init__(self):
+        super().__init__(policy_id=PYTHON_POLICY, python=True)
+
+    def parse(self, content):
+        try:
+            return primary_label(content)[0]
+        except MissingLabel:
+            raise PolicyFailure("INSUFFICIENT_EVIDENCE") from None
+        except ValueError:
+            raise PolicyFailure("AMBIGUOUS_EVIDENCE") from None
+
+
+class PyPIProjectAdapter(PageAdapter):
+    def __init__(self):
+        super().__init__(policy_id=PYPI_POLICY, python=False)
+
+    def parse(self, content):
+        try:
+            return pypi_version(content)
         except (ValueError, TypeError, RecursionError):
-            return insufficient(claim, "INSUFFICIENT_EVIDENCE")
-        evidence = reference(page, observed)
-        candidate, current = tuple(map(int, claim.version.split("."))), tuple(map(int, observed.split(".")))
-        verdict, reason = (("SUPPORTED", "MATCHED_PYPI_VERSION") if candidate == current else
-                           ("CONTRADICTED", "OLDER_THAN_PYPI_VERSION") if candidate < current else
-                           ("INSUFFICIENT", "CLAIM_AHEAD_OF_SOURCE"))
-        return ClaimResult(claim=claim, verdict=verdict, reason_code=reason,
-                           evidence_requirements_satisfied=True, evidence=[evidence])
-    except RetrievalTimeout:
-        return insufficient(claim, "RETRIEVAL_TIMEOUT")
-    except RetrievalFailure:
-        return insufficient(claim, "RETRIEVAL_FAILURE")
+            raise PolicyFailure("INSUFFICIENT_EVIDENCE") from None
+
+
+class VersionEvaluator:
+    """Existing bounded numeric comparison, scoped to one compiled policy."""
+
+    def __init__(self, *, policy_id, supported_reason, contradicted_reason):
+        self.policy_id = policy_id
+        self.supported_reason = supported_reason
+        self.contradicted_reason = contradicted_reason
+
+    def evaluate(self, claim, evidence):
+        expected_source = SOURCE_URL if self.policy_id == PYTHON_POLICY else PYPI_URL
+        if evidence.source_id != expected_source or evidence.subject != claim.subject:
+            raise ValueError("evidence subject/source mismatch")
+        candidate = tuple(map(int, claim.asserted_value.split(".")))
+        observed = tuple(map(int, evidence.observed_value.split(".")))
+        if candidate == observed:
+            outcome, reason = Outcome.SUPPORTED, self.supported_reason
+        elif candidate < observed:
+            outcome, reason = Outcome.CONTRADICTED, self.contradicted_reason
+        else:
+            outcome, reason = Outcome.INSUFFICIENT, "CLAIM_AHEAD_OF_SOURCE"
+        return Evaluation(claim_id=claim.claim_id, policy_id=claim.policy_id,
+                          policy_version=claim.policy_version, outcome=outcome,
+                          reason_code=reason, evidence=evidence)
+
+
+class CompiledPolicy:
+    def __init__(self, policy_id, subject, predicate, supported_reason, contradicted_reason):
+        self.policy_id, self.version = policy_id, POLICY_VERSION
+        self.subject, self.predicate = subject, predicate
+        self.adapter = PythonReleaseAdapter() if policy_id == PYTHON_POLICY else PyPIProjectAdapter()
+        self.evaluator = VersionEvaluator(policy_id=policy_id, supported_reason=supported_reason,
+                                          contradicted_reason=contradicted_reason)
+
+
+REGISTRY = StaticPolicyRegistry((
+    CompiledPolicy(PYTHON_POLICY, "python.org/windows", "latest-stable-python-3-version",
+                   "MATCHED_PRIMARY_LABEL", "OLDER_THAN_PRIMARY_LABEL"),
+    CompiledPolicy(PYPI_POLICY, "pypi:requests", "reported-project-version",
+                   "MATCHED_PYPI_VERSION", "OLDER_THAN_PYPI_VERSION"),
+)).freeze()
+
+
+def make_claim(claim):
+    policy = REGISTRY.resolve(claim.policy_id, POLICY_VERSION)
+    return Claim(claim_id=claim.source.claim_id, policy_id=policy.policy_id,
+                 policy_version=policy.version, subject=policy.subject,
+                 predicate=policy.predicate, asserted_value=claim.version)
+
+
+def to_wire_evidence(evidence):
+    identity = (f"{evidence.source_id}|{evidence.retrieval_mode}|"
+                f"{evidence.retrieval_id}|{evidence.content_sha256}")
+    return WireEvidence(evidence_id=digest(identity), url=evidence.source_id,
+                        retrieval_mode=evidence.retrieval_mode, retrieval_id=evidence.retrieval_id,
+                        content_sha256=evidence.content_sha256, observed_version=evidence.observed_value,
+                        retrieved_at=evidence.retrieved_at, observed_at=evidence.observed_at)
+
+
+async def verify_claim(claim, source, *, request_id, fixture, clock):
+    """Adapt the legacy bound claim and internal result to the unchanged 004B model."""
+    try:
+        typed_claim = make_claim(claim)
+        evaluation = await REGISTRY.evaluate(typed_claim, source, fixture=fixture, clock=clock)
+    except PolicyFailure as failure:
+        evaluation = Evaluation(claim_id=claim.source.claim_id, policy_id=claim.policy_id,
+                                policy_version=POLICY_VERSION, outcome=Outcome.INSUFFICIENT,
+                                reason_code=failure.reason_code, evidence=None)
+    except (UnknownPolicy, ValueError, TypeError, AttributeError):
+        evaluation = Evaluation(claim_id=claim.source.claim_id, policy_id=claim.policy_id,
+                                policy_version=POLICY_VERSION, outcome=Outcome.INSUFFICIENT,
+                                reason_code="VERIFIER_ERROR", evidence=None)
+    evidence = [to_wire_evidence(evaluation.evidence)] if evaluation.evidence is not None else []
+    return ClaimResult(claim=claim, verdict=evaluation.outcome.value,
+                       reason_code=evaluation.reason_code,
+                       evidence_requirements_satisfied=bool(evidence), evidence=evidence)

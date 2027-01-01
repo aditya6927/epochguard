@@ -20,6 +20,14 @@ The November 14, 2026 maintainer-authorized exact-template run used actual Tavil
 
 `verifier.multiclaim` is not imported by the legacy `/v1/verify` endpoint. The experimental root-context images include the sibling claim-analysis schema package; the original legacy Docker context remains independent. `verifier.bounded_prose` invokes the existing two-policy evidence engine using independently reconstructed canonical sentences, while separately binding original text/spans. Go rederives those mappings and never consumes 004F planning records.
 
+The protected two-policy Python evidence path uses a frozen, startup-built
+registry of compiled policy implementations. Trusted grammar mappings become
+typed internal claims; policy-specific adapters validate and normalize source
+observations, and deterministic evaluators produce typed outcomes. A single
+compatibility boundary maps those records to the unchanged 004B/004G response
+contracts. This registry does not accept policy definitions or selections from
+candidate/model input and does not change the independent Go validator.
+
 ## Local claim-level reporting (005D)
 
 `verifier.claim_report` emits `005d.claim-report.v1` JSON and optional static HTML for a local operator. It is separate from every HTTP endpoint and enforcement decision. A complete existing `004g.v1` result is revalidated with the current Python schemas, grammar and evidence comparison contract. Each recognized claim receives an ordered evidence-linked entry: 100 for valid SUPPORTED, 0 for valid older-version CONTRADICTED and null for uncertain, invalid, expired or absent evidence. Scores are evidence-relative snapshots, not probabilities, model confidence or origin-freshness attestations. They cannot authorize delivery or prove Go/HMAC validation.
