@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Protocol
 
 from pydantic import Field, model_validator
@@ -76,6 +77,7 @@ class Policy(Protocol):
     version: int
     subject: str
     predicate: str
+    source_id: str
     adapter: EvidenceAdapter
     evaluator: Evaluator
 
@@ -116,6 +118,8 @@ class StaticPolicyRegistry:
         self._policies[key] = policy
 
     def freeze(self) -> StaticPolicyRegistry:
+        if not self._frozen:
+            self._policies = MappingProxyType(dict(self._policies))
         self._frozen = True
         return self
 
@@ -138,5 +142,9 @@ class StaticPolicyRegistry:
             claim.claim_id, policy.policy_id, policy.version
         ):
             raise ValueError("policy returned mismatched evaluation")
+        if evaluation.evidence != evidence:
+            raise ValueError("policy returned evidence not collected for claim")
+        if evidence.subject != policy.subject or evidence.source_id != policy.source_id:
+            raise ValueError("collected evidence does not match registered policy source")
         return evaluation
 

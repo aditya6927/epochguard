@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import dataclass
 
 from pydantic import TypeAdapter
 
@@ -20,8 +21,10 @@ from .contract import (
 from .retrieval import MAX_EVIDENCE_BYTES
 from .typed_policy import (
     Claim,
+    EvidenceAdapter,
     Evaluation,
     Evidence,
+    Evaluator,
     Outcome,
     PolicyFailure,
     StaticPolicyRegistry,
@@ -136,16 +139,15 @@ class PyPIProjectAdapter(PageAdapter):
 
 
 class VersionEvaluator:
-    """Existing bounded numeric comparison, scoped to one compiled policy."""
+    """Existing bounded numeric comparison with its source contract supplied."""
 
-    def __init__(self, *, policy_id, supported_reason, contradicted_reason):
-        self.policy_id = policy_id
+    def __init__(self, *, source_id, supported_reason, contradicted_reason):
+        self.source_id = source_id
         self.supported_reason = supported_reason
         self.contradicted_reason = contradicted_reason
 
     def evaluate(self, claim, evidence):
-        expected_source = SOURCE_URL if self.policy_id == PYTHON_POLICY else PYPI_URL
-        if evidence.source_id != expected_source or evidence.subject != claim.subject:
+        if evidence.source_id != self.source_id or evidence.subject != claim.subject:
             raise ValueError("evidence subject/source mismatch")
         candidate = tuple(map(int, claim.asserted_value.split(".")))
         observed = tuple(map(int, evidence.observed_value.split(".")))
@@ -160,20 +162,38 @@ class VersionEvaluator:
                           reason_code=reason, evidence=evidence)
 
 
+@dataclass(frozen=True)
 class CompiledPolicy:
-    def __init__(self, policy_id, subject, predicate, supported_reason, contradicted_reason):
-        self.policy_id, self.version = policy_id, POLICY_VERSION
-        self.subject, self.predicate = subject, predicate
-        self.adapter = PythonReleaseAdapter() if policy_id == PYTHON_POLICY else PyPIProjectAdapter()
-        self.evaluator = VersionEvaluator(policy_id=policy_id, supported_reason=supported_reason,
-                                          contradicted_reason=contradicted_reason)
+    policy_id: str
+    version: int
+    subject: str
+    predicate: str
+    source_id: str
+    adapter: EvidenceAdapter
+    evaluator: Evaluator
 
 
 REGISTRY = StaticPolicyRegistry((
-    CompiledPolicy(PYTHON_POLICY, "python.org/windows", "latest-stable-python-3-version",
-                   "MATCHED_PRIMARY_LABEL", "OLDER_THAN_PRIMARY_LABEL"),
-    CompiledPolicy(PYPI_POLICY, "pypi:requests", "reported-project-version",
-                   "MATCHED_PYPI_VERSION", "OLDER_THAN_PYPI_VERSION"),
+    CompiledPolicy(
+        policy_id=PYTHON_POLICY,
+        version=POLICY_VERSION,
+        subject="python.org/windows",
+        predicate="latest-stable-python-3-version",
+        source_id=SOURCE_URL,
+        adapter=PythonReleaseAdapter(),
+        evaluator=VersionEvaluator(source_id=SOURCE_URL, supported_reason="MATCHED_PRIMARY_LABEL",
+                                   contradicted_reason="OLDER_THAN_PRIMARY_LABEL"),
+    ),
+    CompiledPolicy(
+        policy_id=PYPI_POLICY,
+        version=POLICY_VERSION,
+        subject="pypi:requests",
+        predicate="reported-project-version",
+        source_id=PYPI_URL,
+        adapter=PyPIProjectAdapter(),
+        evaluator=VersionEvaluator(source_id=PYPI_URL, supported_reason="MATCHED_PYPI_VERSION",
+                                   contradicted_reason="OLDER_THAN_PYPI_VERSION"),
+    ),
 )).freeze()
 
 
